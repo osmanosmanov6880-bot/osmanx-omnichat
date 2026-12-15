@@ -443,7 +443,7 @@ async def _process_outbox_round(db_factory, limit=20):
                     if message and message.organization_id==job.organization_id:
                         message.delivery_status=delivery
                         if status=='done':
-                            message.external_id=external_id or f'local-out-{message.id}'
+                            message.external_id=external_id
                             # 2xx from the official provider proves API acceptance,
                             # not delivery to the recipient and not that they read it.
                             message.response_confirmed_at=now()
@@ -557,6 +557,13 @@ async def _process_outbox_round(db_factory, limit=20):
                     else:
                         external_id=await adapter.send_message(
                             credentials,channel,conv,message.body)
+                    # A live adapter must supply an actual provider receipt. A
+                    # missing/malformed ID after the send marker is uncertain,
+                    # not a successful local synthetic message and not a retry.
+                    if (not isinstance(external_id,str) or not external_id.strip()
+                        or len(external_id)>250 or external_id!=external_id.strip()
+                        or external_id.startswith('local-out-')):
+                        raise AdapterError('Provider returned no valid message identifier',uncertain=True)
                     if settle('done','accepted',external_id=external_id):
                         # A delivery callback may have arrived before the API
                         # response was committed. Reconcile in a NEW transaction

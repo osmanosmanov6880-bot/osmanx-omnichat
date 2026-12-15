@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import pytest
 from types import SimpleNamespace
 
 from sqlalchemy import text
@@ -235,3 +236,96 @@ def test_operator_cancel_and_verified_retry_add_audit_events_only_after_cas(clie
         rows=s.query(DeliveryTransition).filter_by(job_id=another_job).all()
         assert [(e.status_from,e.status_to,e.event_code) for e in rows]==[
             ('failed','queued','operator_verified_retry')]
+
+
+@pytest.mark.parametrize('whole_org',[False,True])
+def test_r36_pause_after_claim_blocks_checkpoint_and_returns_unsent_job(client,whole_org):
+    from app.outbox_recovery import mark_send_started, release_paused_preflight
+    org=register(client,'r36-late-pause@example.com')['organization']['id']
+    cid,jid,mid=add_job(org,'late-pause')
+    token='late-pause-test-claim'
+    with db.SessionLocal() as session:
+        job=session.get(OutgoingJob,jid)
+        job.status='processing';job.claim_token=token;job.claimed_at=now();job.attempts=1
+        session.commit()
+    payload={'reason_code':'incident'}
+    if not whole_org:
+        payload['channel_id']=cid
+    assert client.post('/api/operations/dispatch-pauses',json=payload).status_code==200
+    with db.SessionLocal() as session:
+        assert not mark_send_started(session,jid,token,org)
+        assert session.get(OutgoingJob,jid).send_started_at is None
+        assert release_paused_preflight(session,jid,token,org)
+        job=session.get(OutgoingJob,jid)
+        assert job.status=='queued' and job.attempts==0 and job.claim_token is None
+        assert job.send_started_at is None
+        assert session.get(Message,mid).external_id is None
+
+
+def test_r36_expired_pause_does_not_block_checkpoint(client):
+    from app.outbox_recovery import mark_send_started
+    org=register(client,'r36-expired-late-pause@example.com')['organization']['id']
+    cid,jid,_=add_job(org,'expired-late-pause')
+    assert client.post('/api/operations/dispatch-pauses',json={
+        'channel_id':cid,'reason_code':'incident','minutes':5}).status_code==200
+    with db.SessionLocal() as session:
+        session.query(DispatchPause).filter_by(organization_id=org).one().expires_at=now()-1
+        job=session.get(OutgoingJob,jid)
+        job.status='processing';job.claim_token='expiry-claim';job.claimed_at=now()
+        session.commit()
+        assert mark_send_started(session,jid,'expiry-claim',org)
+
+
+@pytest.mark.parametrize('receipt',[None,'',' ','local-out-placeholder','x'*251,True])
+def test_r36_invalid_provider_receipt_never_marks_sent(client,monkeypatch,receipt):
+    import app.services as services
+    org=register(client,'r36-no-receipt@example.com')['organization']['id']
+    _,jid,mid=add_job(org,'no-receipt')
+    calls=[]
+    class Provider:
+        async def send_message(self,*args,**kwargs):
+            calls.append(1)
+            return receipt
+    monkeypatch.setattr(services,'adapter_for',lambda provider:Provider())
+    monkeypatch.setattr(services,'unseal',lambda encrypted:{})
+    assert asyncio.run(process_outbox(db.SessionLocal))==1
+    assert asyncio.run(process_outbox(db.SessionLocal))==0
+    assert calls==[1]
+    with db.SessionLocal() as session:
+        job=session.get(OutgoingJob,jid)
+        msg=session.get(Message,mid)
+        assert job.status=='uncertain' and job.send_started_at is not None
+        assert msg.delivery_status=='uncertain' and msg.external_id is None
+        assert msg.response_confirmed_at is None
+        events=session.query(DeliveryTransition).filter_by(job_id=jid).all()
+        assert not any(e.event_code=='api_accepted' for e in events)
+
+
+@pytest.mark.parametrize('response',[
+    {'ok':True,'result':{'message_id':True}},
+    {'ok':True,'result':{'message_id':-1}},
+    {'ok':True,'result':{'message_id':0}},
+    {'ok':True,'result':{'message_id':'123'}},
+    {'ok':True,'result':{'message_id':None}},
+    {'ok':False,'result':{'message_id':123}},
+    {'ok':True,'result':[]},
+])
+def test_telegram_malformed_receipt_is_uncertain(monkeypatch,response):
+    from app.integrations import adapters
+    from app.integrations.base import AdapterError
+    async def fake_call(*args,**kwargs):
+        return response
+    monkeypatch.setattr(adapters,'call',fake_call)
+    with pytest.raises(AdapterError) as err:
+        asyncio.run(adapters.TelegramAdapter().send_message(
+            {'access_token':'fixture-only'},None,SimpleNamespace(external_chat_id='fixture'),'test'))
+    assert err.value.uncertain and not err.value.retriable
+
+
+def test_telegram_positive_receipt_is_preserved(monkeypatch):
+    from app.integrations import adapters
+    async def fake_call(*args,**kwargs):
+        return {'ok':True,'result':{'message_id':12345}}
+    monkeypatch.setattr(adapters,'call',fake_call)
+    assert asyncio.run(adapters.TelegramAdapter().send_message(
+        {'access_token':'fixture-only'},None,SimpleNamespace(external_chat_id='fixture'),'test'))=='12345'

@@ -91,6 +91,7 @@ def recover_stale_jobs(db, *, stamp: float | None = None, limit: int = 300) -> d
 def mark_send_started(db, job_id: str, claim_token: str, org_id: str, *,
                       dispatch_token: str | None = None) -> bool:
     """The LAST durable gate before calling an external send_message/template."""
+    from .dispatch_control import allowed_to_claim
     stamp=now()
     slot_guard = ([exists(select(ChannelDispatchLease.channel_id).where(
         ChannelDispatchLease.channel_id==OutgoingJob.channel_id,
@@ -102,6 +103,7 @@ def mark_send_started(db, job_id: str, claim_token: str, org_id: str, *,
         OutgoingJob.status=='processing',OutgoingJob.claim_token==claim_token,
         OutgoingJob.send_started_at.is_(None),
         *slot_guard,
+        allowed_to_claim(OutgoingJob.organization_id, OutgoingJob.channel_id, stamp),
         # The last durable pre-HTTP gate must inspect the channel's *current*
         # pause state, not an ORM object cached before another process paused.
         exists(select(ChannelConnection.id).where(
@@ -123,7 +125,10 @@ def release_paused_preflight(db, job_id: str, claim_token: str, org_id: str) -> 
     else's claim, an external POST checkpoint, or a resumed channel. No
     attempt is consumed, and no user message is marked sent.
     """
+    from .dispatch_control import allowed_to_claim
+    stamp=now()
     paused=or_(
+        ~allowed_to_claim(OutgoingJob.organization_id, OutgoingJob.channel_id, stamp),
         exists(select(ChannelConnection.id).where(
             ChannelConnection.id==OutgoingJob.channel_id,
             ChannelConnection.organization_id==org_id,
@@ -136,7 +141,7 @@ def release_paused_preflight(db, job_id: str, claim_token: str, org_id: str) -> 
         OutgoingJob.send_started_at.is_(None),paused
     ).values(status='queued', claimed_at=None, claim_token=None,
              attempts=case((OutgoingJob.attempts>0,OutgoingJob.attempts-1),else_=0),
-             last_error=None, next_attempt_at=now()+1)).rowcount
+             last_error=None, next_attempt_at=stamp+1)).rowcount
     db.commit()
     return changed==1
 
