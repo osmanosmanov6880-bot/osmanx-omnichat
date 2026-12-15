@@ -229,9 +229,13 @@ class TelegramAdapter(DemoAdapter):
     async def send_message(self,credentials,channel,conversation,text,message_id=None):
         token = credentials['access_token']
         result = await call('POST',f'https://api.telegram.org/bot{quote(token,safe=":")}/sendMessage',json_data={'chat_id':conversation.external_chat_id,'text':text})
-        if not result.get('ok') or not (result.get('result') or {}).get('message_id'):
+        payload=result.get('result') if isinstance(result,dict) and result.get('ok') is True else None
+        mid=payload.get('message_id') if isinstance(payload,dict) else None
+        # Telegram documents message_id as an integer. A malformed response
+        # after a POST must not become an acceptance receipt.
+        if type(mid) is not int or mid<=0:
             raise AdapterError('Telegram не подтвердил сообщение',uncertain=True)
-        return str(result['result']['message_id'])
+        return str(mid)
 
 class VKAdapter(DemoAdapter):
     """VK community messages via a group access token; never personal user DM access."""
